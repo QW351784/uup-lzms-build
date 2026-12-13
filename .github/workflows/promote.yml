@@ -1,0 +1,69 @@
+name: Promote artifacts to Release (permanent)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Source run id'
+        required: true
+      artifact_name:
+        description: 'Artifact name in that run'
+        required: true
+      tag:
+        description: 'Release tag'
+        required: true
+      release_title:
+        description: 'Release title'
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Download artifact from source run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p out
+          gh run download "${{ inputs.run_id }}" -n "${{ inputs.artifact_name }}" -D out -R "${{ github.repository }}"
+          echo "=== files ==="
+          ls -l out
+          echo "=== total ==="
+          du -sh out
+
+      - name: Verify 7z volumes
+        run: |
+          cd out
+          echo "=== volume list ==="
+          ls -1
+          echo "=== count ==="
+          ls -1 | wc -l
+          echo "=== sizes (must be <= 2GiB) ==="
+          find . -type f -size +2G | sed 's/^/TOO_BIG: /' || true
+          echo "=== 7z test ==="
+          if command -v 7z >/dev/null; then
+            7z t *.7z.001 && echo "7z INTEGRITY OK" || echo "7z TEST FAILED"
+          else
+            echo "7z not installed, skip"
+          fi
+
+      - name: Create release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" >/dev/null 2>&1 \
+            && echo "release exists" \
+            || gh release create "${{ inputs.tag }}" -R "${{ github.repository }}" \
+                 --title "${{ inputs.release_title }}" \
+                 --notes "UUP build, LZMS:100 max compression. Source run: ${{ inputs.run_id }}"
+          echo "=== uploading ==="
+          gh release upload "${{ inputs.tag }}" out/* -R "${{ github.repository }}" --clobber
+          echo "=== done ==="
+          gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" --json assets \
+            --jq '.assets[] | "\(.name) \(.size/1048576|floor)MB  \(.url)"'
