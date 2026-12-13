@@ -1,0 +1,120 @@
+name: UUP ISO Build (LZMS max)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'UUP dump build UUID'
+        required: true
+      pack:
+        description: 'Language pack (zh-cn)'
+        required: true
+        default: 'zh-cn'
+      edition:
+        description: 'Base editions, semicolon separated'
+        required: true
+      virtual_editions:
+        description: 'Virtual editions, comma separated (empty = none)'
+        required: false
+        default: ''
+      out_name:
+        description: 'Output ISO base name'
+        required: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Download UUP package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ed = [uri]::EscapeDataString('${{ inputs.edition }}')
+          $url = "https://uupdump.net/get.php?id=${{ inputs.build_id }}&pack=${{ inputs.pack }}&edition=$ed&autodl=2"
+          Write-Host "Fetching: $url"
+          Invoke-WebRequest -Uri $url -OutFile pkg.zip -UseBasicParsing
+          Expand-Archive -Path pkg.zip -DestinationPath . -Force
+          Get-ChildItem | Format-Table Name,Length
+
+      - name: Configure ConvertConfig.ini
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ini = Get-Content ConvertConfig.ini -Raw
+          $ini = $ini -replace '(?m)^\s*AutoStart\s*=.*$',    'AutoStart    =1'
+          $ini = $ini -replace '(?m)^\s*AddUpdates\s*=.*$',   'AddUpdates   =1'
+          $ini = $ini -replace '(?m)^\s*Cleanup\s*=.*$',      'Cleanup      =1'
+          $ini = $ini -replace '(?m)^\s*NetFx3\s*=.*$',       'NetFx3       =1'
+          $ini = $ini -replace '(?m)^\s*wim2esd\s*=.*$',      'wim2esd      =1'
+          $ini = $ini -replace '(?m)^\s*wim2swm\s*=.*$',      'wim2swm      =0'
+          $ve = '${{ inputs.virtual_editions }}'
+          if ($ve.Trim() -ne '') {
+            $ini = $ini -replace '(?m)^\s*StartVirtual\s*=.*$', 'StartVirtual =1'
+            $ini = $ini -replace '(?m)^\s*vAutoStart\s*=.*$',   'vAutoStart   =1'
+            $ini = $ini -replace '(?m)^\s*vAutoEditions\s*=.*$', "vAutoEditions=$ve"
+            $ini = $ini -replace '(?m)^\s*vwim2esd\s*=.*$',     'vwim2esd     =1'
+          }
+          Set-Content -Path ConvertConfig.ini -Value $ini -Encoding ascii
+          Write-Host '=== ConvertConfig.ini ==='
+          Get-Content ConvertConfig.ini
+
+      - name: Disable auto-convert in download script
+        shell: pwsh
+        run: |
+          $c = Get-Content uup_download_windows.cmd -Raw
+          $c = $c -replace 'call convert-UUP\.cmd', 'echo AUTO_CONVERT_DISABLED'
+          Set-Content -Path uup_download_windows.cmd -Value $c -Encoding ascii
+
+      - name: Download UUP files and converter
+        shell: cmd
+        run: |
+          echo y | uup_download_windows.cmd
+
+      - name: Patch converter to LZMS:100 (max)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path convert-UUP.cmd)) { throw 'convert-UUP.cmd not found' }
+          $c = Get-Content convert-UUP.cmd -Raw
+          $before = ([regex]::Matches($c, '--compress=LZMS')).Count
+          $c = $c -replace '--compress=LZMS\s+--solid', '--compress=LZMS:100 --solid'
+          $c = $c -replace '--compress=LZMS(?!=:)(?!:100)', '--compress=LZMS:100'
+          Set-Content -Path convert-UUP.cmd -Value $c -Encoding ascii
+          Write-Host "LZMS occurrences before: $before"
+          Select-String -Path convert-UUP.cmd -Pattern 'compress=LZMS' | ForEach-Object { Write-Host $_.Line.Trim() }
+
+      - name: Convert to ISO
+        shell: cmd
+        run: |
+          echo y | convert-UUP.cmd
+
+      - name: Locate ISO
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse -Filter *.iso | ForEach-Object { Write-Host $_.FullName $_.Length }
+          $iso = Get-ChildItem -Recurse -Filter *.iso | Sort-Object Length -Descending | Select-Object -First 1
+          if (!$iso) { throw 'No ISO produced' }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Rename-Item $iso.FullName '${{ inputs.out_name }}.iso'
+          Move-Item '${{ inputs.out_name }}.iso' out\
+          Write-Host "ISO size: $((Get-Item 'out/${{ inputs.out_name }}.iso').Length)"
+
+      - name: Split ISO into 1900MB volumes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location out
+          & 'C:\Program Files\7-Zip\7z.exe' a -v1900m -mx=0 '${{ inputs.out_name }}.7z' '${{ inputs.out_name }}.iso'
+          Remove-Item '${{ inputs.out_name }}.iso'
+          Get-ChildItem | Format-Table Name,Length
+          Pop-Location
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.out_name }}
+          path: out/*.7z.*
+          compression-level: 0
+          retention-days: 5
