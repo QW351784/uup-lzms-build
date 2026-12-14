@@ -18,19 +18,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
+      - uses: actions/checkout@v4
+
       - name: Install emulator stack
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf swtpm p7zip-full
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf swtpm p7zip-full imagemagick
           qemu-system-x86_64 --version | head -1
 
       - name: Pull the volumes
         run: |
           mkdir -p work && cd work
           B="https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}"
-          for i in 001 002 003 004; do
-            curl -sL -O "$B/ws2028-turbine.7z.$i"
-          done
+          for i in 001 002 003 004; do curl -sL -O "$B/ws2028-turbine.7z.$i"; done
           ls -lh
 
       - name: Unpack to raw disk
@@ -45,34 +45,28 @@ jobs:
         run: |
           cd work
           cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
-          mkdir -p shots
+          mkdir -p shots tpm
           swtpm socket --tpm2 --tpmstate dir=tpm --ctrl type=unixio,path=tpm/s.sock --daemon || true
-          qemu-system-x86_64 \
-            -machine q35,accel=tcg -cpu max -smp 4 -m 4096 \
+          qemu-system-x86_64 -machine q35,accel=tcg -cpu max -smp 4 -m 4096 \
             -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
             -drive if=pflash,format=raw,file=vars.fd \
             -chardev socket,id=c,path=tpm/s.sock -tpmdev emulator,id=t,chardev=c -device tpm-tis,tpmdev=t \
             -drive file=disk.raw,format=raw,if=ide,index=0,media=disk \
             -boot order=c -vga std -display none \
-            -monitor unix:mon.sock,server,nowait -daemonize -pidfile q.pid || true
+            -monitor unix:mon.sock,server,nowait -daemonize -pidfile q.pid
           sleep 5
           END=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
           N=0
-          while [ $(date +%s) -lt $END ]; do
+          while [ "$(date +%s)" -lt "$END" ]; do
             N=$((N+1))
-            printf 'screendump shots/f%03d.ppm\n' $N | socat - UNIX-CONNECT:mon.sock - > /dev/null 2>&1 || \
-              python3 -c "
-import socket,time,sys
-s=socket.socket(socket.AF_UNIX); s.connect('mon.sock'); time.sleep(.2)
-s.sendall(b'screendump shots/f%03d.ppm\n'%$N); time.sleep(1)" || true
+            F=$(printf 'shots/f%03d.ppm' "$N")
+            python3 "$GITHUB_WORKSPACE/.github/scripts/shoot.py" mon.sock "$F" || true
             sleep 40
           done
           ls shots | wc -l
-          for f in shots/*.ppm; do convert "$f" "${f%.ppm}.png" 2>/dev/null || python3 -c "
-from PIL import Image; import sys
-im=Image.open('$f'); im.thumbnail((1280,1280)); im.save('${f%.ppm}.png')" || true; done
+          for f in shots/*.ppm; do convert "$f" "${f%.ppm}.png" || true; done
           rm -f shots/*.ppm
-          kill $(cat q.pid) 2>/dev/null || true
+          kill "$(cat q.pid)" 2>/dev/null || true
           ls -lh shots | tail -5
 
       - name: Keep the frames
