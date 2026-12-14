@@ -1,0 +1,129 @@
+name: Build WS2028 Turbine VHDX
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: 'GitHub artifact id to install'
+        default: '16667962193'
+      image_index:
+        description: 'Image index inside install.esd (6 = Turbine desktop)'
+        default: '6'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 340
+    steps:
+      - name: Show environment
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          & "C:\Program Files\7-Zip\7z.exe" | Select-Object -First 3
+
+      - name: Download artifact from GitHub
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $repo = "${{ github.repository }}"
+          $id = "${{ inputs.artifact_id }}"
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $u = "https://api.github.com/repos/$repo/actions/artifacts/$id/zip"
+          Invoke-WebRequest -Uri $u -Headers $h -OutFile "$env:RUNNER_TEMP\pkg.zip" -MaximumRedirection 5
+          (Get-Item "$env:RUNNER_TEMP\pkg.zip").Length / 1GB
+
+      - name: Extract 7z volumes then ISO
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          & "C:\Program Files\7-Zip\7z.exe" x "$t\pkg.zip" "-o$t\parts" -y | Select-Object -Last 3
+          $first = Get-ChildItem "$t\parts\*.7z.001" | Select-Object -First 1
+          & "C:\Program Files\7-Zip\7z.exe" x $first.FullName "-o$t\iso" -y | Select-Object -Last 3
+          Remove-Item "$t\parts" -Recurse -Force
+          Get-ChildItem "$t\iso"
+
+      - name: Create GPT VHDX
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $vhd = "$t\ws2028-turbine.vhdx"
+          @"
+          create vdisk file="$vhd" maximum=40960 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          convert gpt
+          create partition efi size=260
+          format quick fs=fat32 label=EFI
+          assign letter=S
+          create partition msr size=16
+          create partition primary
+          format quick fs=ntfs label=Windows
+          assign letter=W
+          exit
+          "@ | Out-File -FilePath "$t\dp1.txt" -Encoding ascii
+          diskpart /s "$t\dp1.txt"
+          Get-Volume | Where-Object DriveLetter -in 'S','W' | Format-Table DriveLetter,FileSystem,Size
+
+      - name: Mount ISO and apply image
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $iso = Get-ChildItem "$t\iso\*.iso" | Select-Object -First 1
+          Mount-DiskImage -ImagePath $iso.FullName
+          Start-Sleep -Seconds 5
+          $vol = Get-DiskImage -ImagePath $iso.FullName | Get-Volume
+          $d = $vol.DriveLetter
+          "ISO mounted at $d`:"
+          $wim = "$d`:\sources\install.esd"
+          Get-Item $wim | Select-Object Length
+          & dism /Get-WimInfo /WimFile:$wim | Select-Object -First 40
+          $idx = "${{ inputs.image_index }}"
+          & dism /Apply-Image /ImageFile:$wim /Index:$idx /ApplyDir:W:\
+          if ($LASTEXITCODE -ne 0) { throw "DISM apply failed: $LASTEXITCODE" }
+          Get-ChildItem W:\ | Select-Object Name
+
+      - name: Write boot files
+        shell: pwsh
+        run: |
+          $r = & bcdboot W:\Windows /s S: /f UEFI
+          $r
+          if ($LASTEXITCODE -ne 0) { throw "bcdboot failed" }
+          Get-ChildItem S:\EFI\Microsoft\Boot | Select-Object Name,Length
+
+      - name: Detach VHDX
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          @"
+          select vdisk file="$t\ws2028-turbine.vhdx"
+          detach vdisk
+          exit
+          "@ | Out-File "$t\dp2.txt" -Encoding ascii
+          diskpart /s "$t\dp2.txt"
+          Get-Item "$t\ws2028-turbine.vhdx" | Select-Object Length
+
+      - name: Compress into release-sized volumes
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          New-Item -ItemType Directory -Force -Path "$t\out" | Out-Null
+          & "C:\Program Files\7-Zip\7z.exe" a -v1800m -mx1 -mmt4 "$t\out\ws2028-turbine.7z" "$t\ws2028-turbine.vhdx" | Select-Object -Last 5
+          Get-ChildItem "$t\out" | Select-Object Name,@{n='GB';e={[math]::Round($_.Length/1GB,2)}}
+
+      - name: Upload to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $t = $env:RUNNER_TEMP
+          $tag = "vhdx-${{ github.run_id }}"
+          gh release create $tag --title "Windows Server 2028 Turbine VHDX (index ${{ inputs.image_index }})" --notes "通过 DISM 离线应用 install.esd index ${{ inputs.image_index }} 生成，UEFI 可启动。解压分卷后为 VHDX。" --repo "${{ github.repository }}"
+          Get-ChildItem "$t\out\*" -File | ForEach-Object {
+            gh release upload $tag $_.FullName --repo "${{ github.repository }}" --clobber
+          }
+          gh release view $tag --repo "${{ github.repository }}" --json assets -q '.assets[].name'
