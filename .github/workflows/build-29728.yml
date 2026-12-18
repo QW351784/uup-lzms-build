@@ -1,0 +1,100 @@
+name: Win11 29728.1002 11-in-1 LZMS direct
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate fresh aria2 lists from Windows Update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          php helper/gen_aria2.php
+          if ($LASTEXITCODE -ne 0) { throw "gen_aria2 failed ($LASTEXITCODE)" }
+          Get-ChildItem helper\aria2_*.txt | Format-Table Name,Length
+
+      - name: Download UUP converter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ok = $false
+          for ($i = 1; $i -le 20; $i++) {
+            try {
+              Invoke-WebRequest -Uri 'https://uupdump.net/misc/uup-converter-wimlib-v128m.7z' -OutFile 'uup-converter-wimlib.7z' -UseBasicParsing -TimeoutSec 120
+              if ((Get-Item 'uup-converter-wimlib.7z').Length -gt 1000000) { $ok = $true; break }
+            } catch { Write-Host "converter download attempt $i failed: $_" }
+            Start-Sleep -Seconds 15
+          }
+          if (!$ok) { throw 'converter download failed' }
+          Get-Item 'uup-converter-wimlib.7z' | Format-Table Name,Length
+
+      - name: Download UUP files and apps
+        shell: cmd
+        run: |
+          where aria2c || exit /b 1
+          aria2c --no-conf --async-dns=false --console-log-level=warn --log-level=info --log="aria2_apps.log" -x16 -s16 -j25 -c -R -d "UUPs" -i "helper\aria2_app.txt"
+          if errorlevel 1 exit /b 1
+          aria2c --no-conf --async-dns=false --console-log-level=warn --log-level=info --log="aria2_uup.log" -x16 -s16 -j5 -c -R -d "UUPs" -i "helper\aria2_uup.txt"
+          if errorlevel 1 exit /b 1
+
+      - name: Extract converter and apply config
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & 'C:\Program Files\7-Zip\7z.exe' x -x!ConvertConfig.ini -x!CustomAppsList.txt -y 'uup-converter-wimlib.7z'
+          if ($LASTEXITCODE -ne 0) { throw '7z extract failed' }
+          Copy-Item 'helper\ConvertConfig.ini' 'ConvertConfig.ini' -Force
+          Copy-Item 'helper\CustomAppsList.txt' 'CustomAppsList.txt' -Force
+          if (!(Test-Path 'convert-UUP.cmd')) { throw 'convert-UUP.cmd missing' }
+
+      - name: Patch converter to LZMS:100 (max)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $c = Get-Content 'convert-UUP.cmd' -Raw
+          $before = ([regex]::Matches($c, '--compress=LZMS')).Count
+          $c = $c -replace '--compress=LZMS\s+--solid', '--compress=LZMS:100 --solid'
+          $c = $c -replace '--compress=LZMS(?!=:)(?!:100)', '--compress=LZMS:100'
+          Set-Content -Path 'convert-UUP.cmd' -Value $c -Encoding ascii
+          Write-Host "LZMS occurrences before: $before"
+          Select-String -Path 'convert-UUP.cmd' -Pattern 'compress=LZMS' | ForEach-Object { Write-Host $_.Line.Trim() }
+
+      - name: Convert to ISO
+        shell: cmd
+        run: |
+          echo y | convert-UUP.cmd
+
+      - name: Locate ISO
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse -Filter *.iso | ForEach-Object { Write-Host $_.FullName $_.Length }
+          $iso = Get-ChildItem -Recurse -Filter *.iso | Sort-Object Length -Descending | Select-Object -First 1
+          if (!$iso) { throw 'No ISO produced' }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Rename-Item $iso.FullName 'Win11_29728.1002_11in1_LZMS.iso'
+          Move-Item 'Win11_29728.1002_11in1_LZMS.iso' out\
+          Write-Host "ISO size: $((Get-Item 'out/Win11_29728.1002_11in1_LZMS.iso').Length)"
+
+      - name: Split ISO into 1900MB volumes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location out
+          & 'C:\Program Files\7-Zip\7z.exe' a -v1900m -mx=0 'Win11_29728.1002_11in1_LZMS.7z' 'Win11_29728.1002_11in1_LZMS.iso'
+          Remove-Item 'Win11_29728.1002_11in1_LZMS.iso'
+          Get-ChildItem | Format-Table Name,Length
+          Pop-Location
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Win11_29728.1002_11in1_LZMS
+          path: out/*.7z.*
+          compression-level: 0
+          retention-days: 5
