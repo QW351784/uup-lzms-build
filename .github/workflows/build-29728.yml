@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & 'C:\Program Files\7-Zip\7z.exe' x -x!ConvertConfig.ini -x!CustomAppsList.txt -y 'uup-converter-wimlib.7z'
+          & 'C:\Program Files\7-Zip\7z.exe' x '-x!ConvertConfig.ini' '-x!CustomAppsList.txt' -y 'uup-converter-wimlib.7z'
           if ($LASTEXITCODE -ne 0) { throw '7z extract failed' }
           Copy-Item 'helper\ConvertConfig.ini' 'ConvertConfig.ini' -Force
           Copy-Item 'helper\CustomAppsList.txt' 'CustomAppsList.txt' -Force
